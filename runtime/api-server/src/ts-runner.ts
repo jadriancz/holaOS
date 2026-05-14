@@ -1679,6 +1679,11 @@ async function defaultRunHarnessHost(params: {
     JSON.stringify(params.requestPayload),
     "utf8",
   ).toString("base64");
+  const requestBase64Dir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "holaboss-harness-request-"),
+  );
+  const requestBase64Path = path.join(requestBase64Dir, "request.b64");
+  fs.writeFileSync(requestBase64Path, requestBase64, "utf8");
 
   let child;
   const harnessCommand = requireRuntimeHarnessAdapter(
@@ -1691,8 +1696,8 @@ async function defaultRunHarnessHost(params: {
         ...argsPrefix,
         entryPath,
         harnessCommand,
-        "--request-base64",
-        requestBase64,
+        "--request-base64-file",
+        requestBase64Path,
       ],
       {
         cwd: runtimeRootDir(),
@@ -1701,6 +1706,7 @@ async function defaultRunHarnessHost(params: {
       },
     );
   } catch (error) {
+    fs.rmSync(requestBase64Dir, { force: true, recursive: true });
     return {
       exitCode: 1,
       stderr: "",
@@ -1711,50 +1717,54 @@ async function defaultRunHarnessHost(params: {
     };
   }
 
-  let stderr = "";
-  child.stderr?.setEncoding("utf8");
-  child.stderr?.on("data", (chunk: string) => {
-    stderr += chunk;
-  });
-
-  let sawEvent = false;
-  let terminalEmitted = false;
-  let lastSequence = 0;
-  const stdout = child.stdout;
-  if (stdout) {
-    stdout.setEncoding("utf8");
-    const lines = createInterface({
-      input: stdout,
-      crlfDelay: Number.POSITIVE_INFINITY,
+  try {
+    let stderr = "";
+    child.stderr?.setEncoding("utf8");
+    child.stderr?.on("data", (chunk: string) => {
+      stderr += chunk;
     });
-    for await (const line of lines) {
-      const event = parseHarnessHostRunnerEvent(line, {
-        logger: params.logger,
+
+    let sawEvent = false;
+    let terminalEmitted = false;
+    let lastSequence = 0;
+    const stdout = child.stdout;
+    if (stdout) {
+      stdout.setEncoding("utf8");
+      const lines = createInterface({
+        input: stdout,
+        crlfDelay: Number.POSITIVE_INFINITY,
       });
-      if (!event) {
-        continue;
-      }
-      sawEvent = true;
-      lastSequence = Math.max(lastSequence, event.sequence);
-      await params.emitEvent(event);
-      if (TERMINAL_EVENT_TYPES.has(event.event_type)) {
-        terminalEmitted = true;
+      for await (const line of lines) {
+        const event = parseHarnessHostRunnerEvent(line, {
+          logger: params.logger,
+        });
+        if (!event) {
+          continue;
+        }
+        sawEvent = true;
+        lastSequence = Math.max(lastSequence, event.sequence);
+        await params.emitEvent(event);
+        if (TERMINAL_EVENT_TYPES.has(event.event_type)) {
+          terminalEmitted = true;
+        }
       }
     }
+
+    const exitCode = await new Promise<number>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", (code) => resolve(code ?? 0));
+    });
+
+    return {
+      exitCode,
+      stderr: stderr.trim(),
+      sawEvent,
+      terminalEmitted,
+      lastSequence,
+    };
+  } finally {
+    fs.rmSync(requestBase64Dir, { force: true, recursive: true });
   }
-
-  const exitCode = await new Promise<number>((resolve, reject) => {
-    child.once("error", reject);
-    child.once("close", (code) => resolve(code ?? 0));
-  });
-
-  return {
-    exitCode,
-    stderr: stderr.trim(),
-    sawEvent,
-    terminalEmitted,
-    lastSequence,
-  };
 }
 
 function defaultExecutionDeps(): TsRunnerExecutionDeps {
@@ -2413,8 +2423,13 @@ export async function runTsRunnerCli(
 ): Promise<number> {
   const io = options.io ?? { stdout: process.stdout, stderr: process.stderr };
   const logger = options.logger ?? console;
-  const requestBase64 =
-    argv[0] === "--request-base64" ? (argv[1] ?? "") : (argv[0] ?? "");
+  const requestBase64File =
+    argv[0] === "--request-base64-file" ? (argv[1] ?? "") : "";
+  const requestBase64 = requestBase64File
+    ? fs.readFileSync(requestBase64File, "utf8").trim()
+    : argv[0] === "--request-base64"
+      ? (argv[1] ?? "")
+      : (argv[0] ?? "");
 
   if (!requestBase64) {
     io.stderr.write("request_base64 is required\n");

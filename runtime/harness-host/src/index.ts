@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 
 import * as Sentry from "@sentry/node";
@@ -15,6 +16,15 @@ type HarnessHostCliDeps = {
 };
 
 export function readRequestBase64(args: string[]) {
+  const fileFlagIndex = args.findIndex((arg) => arg === "--request-base64-file");
+  if (fileFlagIndex !== -1) {
+    const filePath = args[fileFlagIndex + 1];
+    if (!filePath) {
+      throw new Error("missing value for --request-base64-file");
+    }
+    return fs.readFileSync(filePath, "utf8").trim();
+  }
+
   const flagIndex = args.findIndex((arg) => arg === "--request-base64");
   if (flagIndex === -1) {
     throw new Error("missing required argument --request-base64");

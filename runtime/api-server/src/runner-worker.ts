@@ -1,5 +1,7 @@
 import { spawn } from "node:child_process";
 import { Buffer } from "node:buffer";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
 
@@ -17,6 +19,11 @@ const DEFAULT_RUN_TIMEOUT_SECONDS = 1800;
 const DEFAULT_IDLE_TIMEOUT_SECONDS = 900;
 const DEFAULT_TASK_PROPOSAL_RUN_TIMEOUT_SECONDS = 7200;
 const DEFAULT_POST_START_TIMEOUT_GRACE_SECONDS = 60;
+
+type RunnerProcess = {
+  child: ReturnType<typeof spawn>;
+  cleanup: () => void;
+};
 
 export interface RunnerExecutorLike {
   run(payload: Record<string, unknown>): Promise<Record<string, unknown>>;
@@ -46,6 +53,17 @@ export type RunnerEvent = Record<string, unknown>;
 
 function encodeRequest(payload: Record<string, unknown>): string {
   return Buffer.from(JSON.stringify(payload), "utf-8").toString("base64");
+}
+
+function writeRequestBase64File(payload: Record<string, unknown>): string {
+  const requestDir = fs.mkdtempSync(path.join(os.tmpdir(), "holaboss-runner-request-"));
+  const requestPath = path.join(requestDir, "request.b64");
+  fs.writeFileSync(requestPath, encodeRequest(payload), "utf8");
+  return requestPath;
+}
+
+function cleanupRequestBase64File(requestPath: string): void {
+  fs.rmSync(path.dirname(requestPath), { recursive: true, force: true });
 }
 
 function runtimeAppRoot(): string {
@@ -254,13 +272,13 @@ function runtimeApiServerRoot(): string {
 }
 
 function defaultRunnerCommand(payload: Record<string, unknown>): string {
-  const requestBase64 = quoteShellValue(encodeRequest(payload));
+  const requestBase64File = quoteShellValue(writeRequestBase64File(payload));
   const runtimeNodeQuoted = quoteShellValue(runtimeNode());
   const runtimeApiServerRootQuoted = quoteShellValue(runtimeApiServerRoot());
   if (runtimeShellKind() === "powershell") {
-    return `Set-Location -LiteralPath ${runtimeApiServerRootQuoted}; & ${runtimeNodeQuoted} dist/ts-runner.mjs --request-base64 ${requestBase64}`;
+    return `Set-Location -LiteralPath ${runtimeApiServerRootQuoted}; & ${runtimeNodeQuoted} dist/ts-runner.mjs --request-base64-file ${requestBase64File}`;
   }
-  return `cd ${runtimeApiServerRootQuoted} && ${runtimeNodeQuoted} dist/ts-runner.mjs --request-base64 ${requestBase64}`;
+  return `cd ${runtimeApiServerRootQuoted} && ${runtimeNodeQuoted} dist/ts-runner.mjs --request-base64-file ${requestBase64File}`;
 }
 
 function runnerCommand(payload: Record<string, unknown>): string {
@@ -268,18 +286,29 @@ function runnerCommand(payload: Record<string, unknown>): string {
   if (!template) {
     return defaultRunnerCommand(payload);
   }
-  const replacements: Record<string, string> = {
-    request_base64: quoteShellValue(encodeRequest(payload)),
-    runtime_api_server_root: quoteShellValue(runtimeApiServerRoot()),
-    runtime_app_root: quoteShellValue(runtimeAppRoot()),
-    runtime_root: quoteShellValue(runtimeRoot()),
-    runtime_node: quoteShellValue(runtimeNode())
+  const replacementFor = (key: string): string | undefined => {
+    switch (key) {
+      case "request_base64":
+        return quoteShellValue(encodeRequest(payload));
+      case "request_base64_file":
+        return quoteShellValue(writeRequestBase64File(payload));
+      case "runtime_api_server_root":
+        return quoteShellValue(runtimeApiServerRoot());
+      case "runtime_app_root":
+        return quoteShellValue(runtimeAppRoot());
+      case "runtime_root":
+        return quoteShellValue(runtimeRoot());
+      case "runtime_node":
+        return quoteShellValue(runtimeNode());
+      default:
+        return undefined;
+    }
   };
   try {
     const rendered = template.replace(
-      /\{(request_base64|runtime_api_server_root|runtime_app_root|runtime_root|runtime_node)\}/g,
+      /\{(request_base64|request_base64_file|runtime_api_server_root|runtime_app_root|runtime_root|runtime_node)\}/g,
       (match, key) => {
-        const replacement = replacements[key];
+        const replacement = replacementFor(key);
         if (replacement === undefined) {
           throw new Error(`missing placeholder: ${key}`);
         }
@@ -295,6 +324,46 @@ function runnerCommand(payload: Record<string, unknown>): string {
       500,
       `invalid SANDBOX_AGENT_RUNNER_COMMAND_TEMPLATE: ${error instanceof Error ? error.message : String(error)}`
     );
+  }
+}
+
+function spawnRunnerProcess(
+  spawnImpl: typeof spawn,
+  payload: Record<string, unknown>,
+  env: NodeJS.ProcessEnv,
+): RunnerProcess {
+  const template = (process.env.SANDBOX_AGENT_RUNNER_COMMAND_TEMPLATE ?? "").trim();
+  if (template) {
+    return {
+      child: spawnShellCommand(spawnImpl, runnerCommand(payload), {
+        stdio: ["ignore", "pipe", "pipe"],
+        env,
+      }),
+      cleanup: () => {},
+    };
+  }
+
+  const requestBase64File = writeRequestBase64File(payload);
+  try {
+    return {
+      child: spawnImpl(
+        runtimeNode(),
+        [
+          path.join(runtimeApiServerRoot(), "dist", "ts-runner.mjs"),
+          "--request-base64-file",
+          requestBase64File,
+        ],
+        {
+          cwd: runtimeApiServerRoot(),
+          stdio: ["ignore", "pipe", "pipe"],
+          env,
+        },
+      ),
+      cleanup: () => cleanupRequestBase64File(requestBase64File),
+    };
+  } catch (error) {
+    cleanupRequestBase64File(requestBase64File);
+    throw error;
   }
 }
 
@@ -448,16 +517,13 @@ export async function executeRunnerRequest(
           : null,
     };
   }
-  const command = runnerCommand(payload);
   const env = buildRunnerEnv();
   const workspaceId = typeof payload.workspace_id === "string" ? payload.workspace_id.trim() : "";
   if (workspaceId) {
     env.HOLABOSS_WORKSPACE_ID = workspaceId;
   }
-  const child = spawnShellCommand(spawn, command, {
-    stdio: ["ignore", "pipe", "pipe"],
-    env,
-  });
+  const runnerProcess = spawnRunnerProcess(spawn, payload, env);
+  const child = runnerProcess.child;
   const closePromise = new Promise<number>((resolve, reject) => {
     child.once("error", reject);
     child.once("close", (code) => resolve(code ?? 0));
@@ -616,7 +682,12 @@ export async function executeRunnerRequest(
     options.signal?.removeEventListener("abort", abortChild);
   }
 
-  const returnCode = await closePromise;
+  let returnCode: number;
+  try {
+    returnCode = await closePromise;
+  } finally {
+    runnerProcess.cleanup();
+  }
   const stderrText = timedOut
     ? "runner command timed out"
     : idleTimedOut
@@ -660,11 +731,8 @@ export class NativeRunnerExecutor implements RunnerExecutorLike {
 
   async stream(payload: Record<string, unknown>): Promise<Readable> {
     validateRunnerPayload(payload);
-    const command = runnerCommand(payload);
-    const child = spawnShellCommand(spawn, command, {
-      stdio: ["ignore", "pipe", "pipe"],
-      env: buildRunnerEnv(),
-    });
+    const runnerProcess = spawnRunnerProcess(spawn, payload, buildRunnerEnv());
+    const child = runnerProcess.child;
     const stdout = child.stdout;
     const stderr = child.stderr;
     if (!stdout || !stderr) {
@@ -731,6 +799,7 @@ export class NativeRunnerExecutor implements RunnerExecutorLike {
     });
 
     const finalize = (returnCode: number) => {
+      runnerProcess.cleanup();
       if (heartbeat) {
         clearTimeout(heartbeat);
       }
@@ -768,6 +837,7 @@ export class NativeRunnerExecutor implements RunnerExecutorLike {
     };
 
     child.once("error", (error) => {
+      runnerProcess.cleanup();
       if (heartbeat) {
         clearTimeout(heartbeat);
       }
@@ -776,6 +846,7 @@ export class NativeRunnerExecutor implements RunnerExecutorLike {
     child.once("close", (code) => finalize(code ?? 0));
 
     stream.once("close", () => {
+      runnerProcess.cleanup();
       if (heartbeat) {
         clearTimeout(heartbeat);
       }

@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 
-import { runHarnessHostMain } from "./index.js";
+import { readRequestBase64, runHarnessHostMain } from "./index.js";
 
 function createQueuedWritable(calls: string[]): NodeJS.WritableStream {
   let tail = Promise.resolve();
@@ -54,6 +57,21 @@ test("runHarnessHostMain flushes terminal output before exiting successfully", a
     'flush:""',
     "exit:0"
   ]);
+});
+
+test("readRequestBase64 supports request payload files", () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "hb-harness-request-"));
+  try {
+    const requestPath = path.join(tempDir, "request.b64");
+    fs.writeFileSync(requestPath, "encoded-payload\n", "utf8");
+
+    assert.equal(
+      readRequestBase64(["--request-base64-file", requestPath]),
+      "encoded-payload",
+    );
+  } finally {
+    fs.rmSync(tempDir, { force: true, recursive: true });
+  }
 });
 
 test("runHarnessHostMain flushes error output before exiting with failure", async () => {
